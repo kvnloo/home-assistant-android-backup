@@ -11,22 +11,28 @@ import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
 import dagger.hilt.android.testing.UninstallModules
+import io.homeassistant.companion.android.assist.service.WakeWordCommand
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.di.ServerManagerModule
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import javax.inject.Inject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import org.junit.Rule
 import org.junit.Test
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -49,6 +55,9 @@ class AssistActivityTest {
     val serverManager: ServerManager = mockk(relaxed = true) {
         coEvery { isRegistered() } returns true
     }
+
+    @Inject
+    lateinit var wakeWordListeningUseCase: WakeWordListeningUseCase
 
     private val context: Context
         get() = ApplicationProvider.getApplicationContext()
@@ -110,7 +119,28 @@ class AssistActivityTest {
     }
 
     @Test
-    fun `Given Assist kept when a shortcut opens it then a new one replaces it`() {
+    fun `Given Assist shown when the configuration changes then the background listener is not resumed`() {
+        hiltRule.inject()
+        val commands = mutableListOf<WakeWordCommand>()
+        val collection = CoroutineScope(Dispatchers.Unconfined).launch {
+            wakeWordListeningUseCase.commands.toList(commands)
+        }
+        try {
+            launchAssist { scenario ->
+                scenario.recreate()
+                idleMainLooper()
+
+                assertEquals(emptyList<WakeWordCommand>(), commands)
+            }
+        } finally {
+            collection.cancel()
+        }
+    }
+
+    @Test
+    fun `Given Assist kept when a shortcut opens it then it is reused`() {
+        // Still setting up, so the screen is not blocked
+        coEvery { serverManager.integrationRepository(any()) } coAnswers { awaitCancellation() }
         launchAssist { scenario ->
             scenario.onActivity { activity ->
                 getInstrumentation().callActivityOnNewIntent(
@@ -118,16 +148,14 @@ class AssistActivityTest {
                     AssistActivity.newInstance(context, serverId = 2, pipelineId = "other"),
                 )
 
-                assertTrue(activity.isFinishing)
-                val restarted = shadowOf(activity).nextStartedActivity
-                assertEquals(AssistActivity::class.java.name, restarted.component?.className)
-                assertEquals("other", restarted.getStringExtra("pipeline"))
+                assertFalse(activity.isFinishing)
+                assertNull(shadowOf(activity).nextStartedActivity)
             }
         }
     }
 
     @Test
-    fun `Given Assist that could not be set up when a wake word opens it then a new one replaces it`() {
+    fun `Given Assist that could not be set up when a wake word opens it then it is reused`() {
         // The mocked server does not support Assist, so the screen ends up blocked
         launchAssist { scenario ->
             scenario.onActivity { activity ->
@@ -136,10 +164,8 @@ class AssistActivityTest {
                     AssistActivity.newInstance(context, wakeWordPhrase = "Okay Nabu", fromSystemAssistant = true),
                 )
 
-                assertTrue(activity.isFinishing)
-                val restarted = shadowOf(activity).nextStartedActivity
-                assertEquals("Okay Nabu", restarted.getStringExtra("from_wake_word_phrase"))
-                assertTrue(restarted.isSystemAssistantLaunch())
+                assertFalse(activity.isFinishing)
+                assertNull(shadowOf(activity).nextStartedActivity)
             }
         }
     }

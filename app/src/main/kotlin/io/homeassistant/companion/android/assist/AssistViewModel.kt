@@ -28,6 +28,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -137,106 +138,164 @@ class AssistViewModel internal constructor(
     private var sessionTrigger: AssistTrigger = AssistTrigger.ScreenUi
     private var inactivityTimerJob: Job? = null
 
+    /** Setup of the session, or of the one that replaced it. */
+    private var setupJob: Job? = null
+
     /** Listens for the wake word while the screen is visible. */
     private var wakeWordJob: Job? = null
+
+    /** Whether a response is being streamed: its last message is not complete yet. */
+    private var isResponseStreaming = false
 
     /** Whether the screen is hidden: the conversation is kept, but the microphone must not open on its own. */
     private var isHidden = false
 
-    fun onCreate(
+    /**
+     * Sets up the session from what launched Assist: its server, pipeline and input.
+     *
+     * @param serverId server to limit Assist to, or `null` for the pipelines of all servers
+     * @param pipelineId pipeline to use, [PIPELINE_LAST_USED] or [PIPELINE_PREFERRED]
+     * @param startListening whether to listen once ready, or `null` to keep the default
+     */
+    fun initialize(
         hasPermission: Boolean,
         serverId: Int?,
         pipelineId: String?,
         startListening: Boolean?,
         launchTrigger: AssistTrigger,
     ) {
-        viewModelScope.launch {
-            val wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
-            this@AssistViewModel.hasPermission = hasPermission
-            this@AssistViewModel.wakeWordPhrase = wakeWordPhrase
-            this@AssistViewModel.sessionTrigger = launchTrigger
-            serverId?.let {
-                filteredServerId = serverId
-                selectedServerId = serverId
-            }
-            startListening?.let { recorderAutoStart = it }
+        this.hasPermission = hasPermission
+        startSession(serverId, pipelineId, startListening, launchTrigger)
+    }
 
-            if (!serverManager.isRegistered()) {
-                inputMode = AssistInputMode.BLOCKED
-                _conversation.clear()
-                _conversation.add(
-                    AssistMessage(app.getString(commonR.string.not_registered), isInput = false),
-                )
-                return@launch
-            }
+    /** Sets up a session for what a launch asks, interrupting the setup that is still running. */
+    private fun startSession(
+        serverId: Int?,
+        pipelineId: String?,
+        startListening: Boolean?,
+        launchTrigger: AssistTrigger,
+    ) {
+        wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
+        sessionTrigger = launchTrigger
+        filteredServerId = serverId
+        selectedServerId = serverId ?: ServerManager.SERVER_ID_ACTIVE
+        recorderAutoStart = startListening ?: true
 
-            if (
-                pipelineId == PIPELINE_LAST_USED &&
-                recorderAutoStart &&
-                hasPermission &&
-                hasMicrophone &&
-                serverManager.getServer(selectedServerId) != null &&
-                serverManager.integrationRepository(selectedServerId).getLastUsedPipelineSttSupport()
-            ) {
-                // The checks above suspend, the screen can be hidden by now
-                if (!isHidden) {
-                    // Start microphone recording to prevent missing voice input while doing network checks
-                    pendingWakeWordConfirmation = wakeWordPhrase != null
-                    onMicrophoneInput(proactive = true, trigger = sessionTrigger)
-                }
-            }
-
-            val supported = checkSupport()
-            if (supported != true) stopRecording()
-            if (supported == null) { // Couldn't get config
-                inputMode = AssistInputMode.BLOCKED
-                _conversation.clear()
-                _conversation.add(
-                    AssistMessage(app.getString(commonR.string.assist_connnect), isInput = false),
-                )
-            } else if (!supported) { // Core too old or doesn't include assist pipeline
-                inputMode = AssistInputMode.BLOCKED
-                _conversation.clear()
-                _conversation.add(
-                    AssistMessage(
-                        app.getString(
-                            commonR.string.no_assist_support,
-                            "2023.5",
-                            app.getString(commonR.string.no_assist_support_assist_pipeline),
-                        ),
-                        isInput = false,
-                    ),
-                )
-            } else {
-                setPipeline(
-                    when {
-                        pipelineId == PIPELINE_LAST_USED -> serverManager.integrationRepository(
-                            selectedServerId,
-                        ).getLastUsedPipelineId()
-
-                        pipelineId == PIPELINE_PREFERRED -> null
-                        pipelineId?.isNotBlank() == true -> pipelineId
-                        else -> null
-                    },
-                    trigger = sessionTrigger,
-                )
-            }
-
-            if (serverManager.isRegistered()) {
-                loadPipelines()
-            }
-            userCanManagePipelines = serverManager.getServer()?.user?.isAdmin == true
+        val previousSetup = setupJob
+        setupJob = viewModelScope.launch {
+            // Its server may not answer, and the new session must not wait for it
+            previousSetup?.cancelAndJoin()
+            setUpSession(pipelineId)
         }
     }
 
+    private suspend fun setUpSession(pipelineId: String?) {
+        if (!serverManager.isRegistered()) {
+            blockWith(app.getString(commonR.string.not_registered))
+            return
+        }
+
+        startProactiveRecording(pipelineId)
+        setPipelineIfSupported(pipelineId)
+
+        loadPipelines()
+        userCanManagePipelines = serverManager.getServer()?.user?.isAdmin == true
+    }
+
+    /** Sets the pipeline asked by the launch, or blocks Assist when the server does not support it. */
+    private suspend fun setPipelineIfSupported(pipelineId: String?) {
+        val supported = checkSupport()
+        if (supported != true) {
+            stopRecording()
+            abandonWakeWordLaunch()
+        }
+        when (supported) {
+            null -> blockWith(app.getString(commonR.string.assist_connnect))
+
+            false -> blockWith(
+                app.getString(
+                    commonR.string.no_assist_support,
+                    "2023.5",
+                    app.getString(commonR.string.no_assist_support_assist_pipeline),
+                ),
+            )
+
+            true -> setPipeline(resolvePipelineId(pipelineId), trigger = sessionTrigger)
+        }
+    }
+
+    /** Blocks input and replaces the conversation with [message], when Assist cannot be used. */
+    private fun blockWith(message: String) {
+        inputMode = AssistInputMode.BLOCKED
+        _conversation.clear()
+        _conversation.add(AssistMessage(message, isInput = false))
+    }
+
     /**
-     * Update the state of the Assist dialog for a new 'assistant triggered' action
-     * @param lockedMatches whether the locked state changed and contents should be cleared
+     * Starts recording before the pipeline is known when the last used one supports it, to prevent
+     * missing voice input while doing network checks.
+     */
+    private suspend fun startProactiveRecording(pipelineId: String?) {
+        if (
+            pipelineId == PIPELINE_LAST_USED &&
+            recorderAutoStart &&
+            hasPermission &&
+            hasMicrophone &&
+            serverManager.getServer(selectedServerId) != null &&
+            serverManager.integrationRepository(selectedServerId).getLastUsedPipelineSttSupport()
+        ) {
+            // The checks above suspend, the screen can be hidden by now
+            if (!isHidden) {
+                pendingWakeWordConfirmation = wakeWordPhrase != null
+                onMicrophoneInput(proactive = true, trigger = sessionTrigger)
+            }
+        }
+    }
+
+    /** Resolves the pipeline asked by a launch to the ID of a pipeline, `null` for the preferred one. */
+    private suspend fun resolvePipelineId(pipelineId: String?): String? = when {
+        pipelineId == PIPELINE_LAST_USED -> serverManager.integrationRepository(
+            selectedServerId,
+        ).getLastUsedPipelineId()
+
+        pipelineId == PIPELINE_PREFERRED -> null
+        pipelineId?.isNotBlank() == true -> pipelineId
+        else -> null
+    }
+
+    /**
+     * Update the state of the Assist dialog for a new launch while it already exists.
+     *
+     * The wake word and the system assistant continue the session. A launch from the screen
+     * (shortcut, frontend) asks for its own [serverId], [pipelineId] and [startListening], which
+     * replace the session. A session that could not be set up has nothing to continue, and is
+     * replaced as well.
+     *
+     * @param clearConversation whether the conversation must be cleared, e.g. the locked state changed
      * @param launchTrigger what triggered the new action, resolved by the activity the same way as
      * the initial launch so a reused session keeps its real trigger (e.g. a wake word)
      */
-    fun onNewIntent(lockedMatches: Boolean, launchTrigger: AssistTrigger) {
-        if (!lockedMatches && inputMode != AssistInputMode.BLOCKED) {
+    fun onNewIntent(
+        clearConversation: Boolean,
+        serverId: Int?,
+        pipelineId: String?,
+        startListening: Boolean?,
+        launchTrigger: AssistTrigger,
+    ) {
+        // The new intent is delivered before the screen is started again
+        isHidden = false
+        if (launchTrigger == AssistTrigger.ScreenUi || inputMode == AssistInputMode.BLOCKED) {
+            replaceSession(serverId, pipelineId, startListening, launchTrigger)
+            return
+        }
+        if (inputMode == null) {
+            // Still setting up: the setup listens for this launch once the pipeline is ready
+            sessionTrigger = launchTrigger
+            wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
+            recorderAutoStart = true
+            return
+        }
+        if (clearConversation) {
             _conversation.clear()
             _conversation.add(startMessage)
             // The conversation kept by the server must not cross the lock screen either
@@ -251,6 +310,32 @@ class AssistViewModel internal constructor(
             }
             onMicrophoneInput(trigger = sessionTrigger)
         }
+    }
+
+    /** Starts over with the server, pipeline and input of a new launch, as if Assist was just opened. */
+    private fun replaceSession(
+        serverId: Int?,
+        pipelineId: String?,
+        startListening: Boolean?,
+        launchTrigger: AssistTrigger,
+    ) {
+        stopRecording(sendRecorded = false)
+        stopPlayback()
+        abandonWakeWordLaunch()
+        inputMode = null
+        _conversation.clear()
+        _conversation.add(startMessage)
+        _pipelines.clear()
+        startSession(serverId, pipelineId, startListening, launchTrigger)
+    }
+
+    /**
+     * Nothing will confirm or use the wake word of a launch that ends up not listening: the screen
+     * must not wait for it, and a later request must not send it.
+     */
+    private fun abandonWakeWordLaunch() {
+        pendingWakeWordConfirmation = false
+        wakeWordPhrase = null
     }
 
     override fun getInput(): AssistInputMode? = inputMode
@@ -283,7 +368,7 @@ class AssistViewModel internal constructor(
                 null,
                 -> false
             }
-            if (!shouldRun || isPlayingAudio) return false
+            if (!shouldRun || isPlayingAudio || isResponseStreaming) return false
 
             val lastMessage = _conversation.lastOrNull()
             return !(lastMessage == null || lastMessage.isPlaceholder)
@@ -333,6 +418,9 @@ class AssistViewModel internal constructor(
                 }
 
                 allPipelines[serverId] = serverPipelines?.pipelines ?: emptyList()
+                // The session can have been replaced by one for another server while loading
+                if (filteredServerId?.let { it != serverId } == true) return@launch
+                _pipelines.removeAll { it.serverId == serverId }
                 _pipelines.addAll(
                     serverPipelines?.pipelines.orEmpty().map {
                         AssistUiPipeline(
@@ -390,9 +478,8 @@ class AssistViewModel internal constructor(
                 if (recorderAutoStart && (hasPermission || requestSilently)) {
                     inputMode = AssistInputMode.VOICE_INACTIVE
                     if (isHidden) {
-                        // The pipeline finished loading after the screen was hidden: nothing will
-                        // confirm the wake word, so the screen must not wait for it when shown again
-                        pendingWakeWordConfirmation = false
+                        // The pipeline finished loading after the screen was hidden
+                        abandonWakeWordLaunch()
                     } else {
                         onMicrophoneInput(proactive = null, trigger = trigger)
                     }
@@ -492,12 +579,14 @@ class AssistViewModel internal constructor(
     private fun runAssistPipeline(text: String?) {
         val isVoice = text == null
         stopPlayback()
+        isResponseStreaming = false
 
         val userMessage = text?.let { AssistMessage(it, isInput = true) } ?: AssistMessage.placeholder(isInput = true)
         _conversation.add(userMessage)
         val haMessage = AssistMessage.placeholder(isInput = false)
         if (!isVoice) _conversation.add(haMessage)
         var message = if (isVoice) userMessage else haMessage
+        var response = haMessage
 
         // Capture and clear wake word phrase - it should only be sent once for the initial command
         val wakeWord = wakeWordPhrase.also { wakeWordPhrase = null }
@@ -525,27 +614,20 @@ class AssistViewModel internal constructor(
                             stopRecording()
                         }
                     }
+                    isResponseStreaming = false
                     restartInactivityTimer()
                 }
 
-                is AssistEvent.MessageChunk -> {
-                    val lastMessage = _conversation.last()
-                    if (lastMessage == haMessage) {
-                        // Remove '...' message and add the chunk received
-                        _conversation.removeAt(_conversation.lastIndex)
-                        _conversation.add(lastMessage.copy(message = event.chunk))
-                    } else {
-                        // Replace last message with the updated message with the new chunk append
-                        _conversation[_conversation.lastIndex] =
-                            lastMessage.copy(message = lastMessage.message + event.chunk)
-                    }
-                }
+                is AssistEvent.MessageChunk -> response = onResponseChunk(event.chunk, response)
 
                 is AssistEvent.PipelineStarted -> { /* handled below */ }
 
-                is AssistEvent.PipelineEnded,
-                is AssistEvent.PlaybackFinished,
-                -> restartInactivityTimer()
+                is AssistEvent.PipelineEnded -> {
+                    isResponseStreaming = false
+                    restartInactivityTimer()
+                }
+
+                is AssistEvent.PlaybackFinished -> restartInactivityTimer()
 
                 is AssistEvent.ContinueConversation -> if (!isHidden) {
                     onMicrophoneInput(trigger = AssistTrigger.ContinueConversation)
@@ -558,6 +640,18 @@ class AssistViewModel internal constructor(
                 pendingWakeWordConfirmation = false
             }
         }
+    }
+
+    /**
+     * Adds a streamed [chunk] to [response] and returns the updated response. Ignored when the
+     * response is no longer the last message, which means its conversation was replaced.
+     */
+    private fun onResponseChunk(chunk: String, response: AssistMessage): AssistMessage {
+        if (_conversation.lastOrNull() !== response) return response
+        isResponseStreaming = true
+        val updated = response.copy(message = if (response.isPlaceholder) chunk else response.message + chunk)
+        _conversation[_conversation.lastIndex] = updated
+        return updated
     }
 
     fun setPermissionInfo(hasPermission: Boolean, callback: () -> Unit) {
@@ -610,7 +704,7 @@ class AssistViewModel internal constructor(
         wakeWordJob?.cancel()
         // Both can have started again between the screen being paused and stopped
         inactivityTimerJob?.cancel()
-        if (inputMode == AssistInputMode.VOICE_ACTIVE) stopRecording()
+        stopRecording()
         // The background listener stops itself when it opens Assist. An Assist that was first
         // opened without a wake word has no listener of its own to resume it once hidden.
         wakeWordListeningUseCase.resumeListening()

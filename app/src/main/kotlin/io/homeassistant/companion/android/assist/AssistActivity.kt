@@ -12,6 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.lifecycleScope
@@ -29,6 +32,9 @@ import io.homeassistant.companion.android.launch.intentLaunchWithNavigateTo
 import javax.inject.Inject
 import kotlinx.coroutines.launch
 
+private const val EXTRA_SERVER = "server"
+private const val EXTRA_PIPELINE = "pipeline"
+private const val EXTRA_START_LISTENING = "start_listening"
 private const val EXTRA_FROM_SYSTEM_ASSISTANT = "from_system_assistant"
 private val SYSTEM_ASSISTANT_ACTIONS =
     listOf(Intent.ACTION_ASSIST, "android.intent.action.VOICE_ASSIST", Intent.ACTION_VOICE_COMMAND)
@@ -46,17 +52,18 @@ class AssistActivity : BaseActivity() {
     private val viewModel: AssistViewModel by viewModels(
         extrasProducer = {
             defaultViewModelCreationExtras.withCreationCallback<AssistViewModel.Factory> { factory ->
-                factory.create(audioStrategyFactory.create(applicationContext, wakeWordPhrase)).apply { initialize() }
+                factory.create(audioStrategyFactory.create(applicationContext, wakeWordPhrase)).apply {
+                    initializeFromIntent()
+                }
             }
         },
     )
 
     private var contextIsLocked = true
 
+    private var fromFrontend by mutableStateOf(false)
+
     companion object {
-        private const val EXTRA_SERVER = "server"
-        private const val EXTRA_PIPELINE = "pipeline"
-        private const val EXTRA_START_LISTENING = "start_listening"
         private const val EXTRA_FROM_FRONTEND = "from_frontend"
         private const val EXTRA_FROM_WAKE_WORD_PHRASE = "from_wake_word_phrase"
 
@@ -98,7 +105,7 @@ class AssistActivity : BaseActivity() {
             }
         }
 
-        val fromFrontend = intent.getBooleanExtra(EXTRA_FROM_FRONTEND, false)
+        fromFrontend = intent.getBooleanExtra(EXTRA_FROM_FRONTEND, false)
 
         setContent {
             if (viewModel.shouldFinish) {
@@ -171,36 +178,23 @@ class AssistActivity : BaseActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        viewModel.onDestroy()
+        // The ViewModel and what it runs are kept across a configuration change
+        if (!isChangingConfigurations) viewModel.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val launchTrigger = intent.launchTrigger()
-        // A shortcut or the frontend asks for its own server, pipeline and input: only the wake word
-        // and the system assistant continue the conversation that was kept. An Assist that could not
-        // be set up has nothing to continue, and gets another chance.
-        if (launchTrigger == AssistTrigger.ScreenUi ||
-            viewModel.inputMode == AssistViewModelBase.AssistInputMode.BLOCKED
-        ) {
-            finish()
-            startActivity(
-                newInstance(
-                    context = this,
-                    serverId = intent.getIntExtra(EXTRA_SERVER, ServerManager.SERVER_ID_ACTIVE),
-                    pipelineId = intent.getStringExtra(EXTRA_PIPELINE),
-                    startListening = intent.getBooleanExtra(EXTRA_START_LISTENING, true),
-                    fromFrontend = intent.getBooleanExtra(EXTRA_FROM_FRONTEND, false),
-                    wakeWordPhrase = intent.getStringExtra(EXTRA_FROM_WAKE_WORD_PHRASE),
-                    fromSystemAssistant = intent.isSystemAssistantLaunch(),
-                ),
-            )
-            return
-        }
         this.intent = intent
+        fromFrontend = intent.getBooleanExtra(EXTRA_FROM_FRONTEND, false)
 
         val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
-        viewModel.onNewIntent(contextIsLocked == isLocked, launchTrigger)
+        viewModel.onNewIntent(
+            clearConversation = contextIsLocked != isLocked,
+            serverId = intent.serverId(),
+            pipelineId = intent.pipelineId(),
+            startListening = intent.startListening(),
+            launchTrigger = intent.launchTrigger(),
+        )
         updateShowWhenLocked(isLocked)
     }
 
@@ -228,27 +222,12 @@ class AssistActivity : BaseActivity() {
     }
 
     /** Initializes a new ViewModel from the intent that launched Assist. */
-    private fun AssistViewModel.initialize() {
-        onCreate(
+    private fun AssistViewModel.initializeFromIntent() {
+        initialize(
             hasPermission = hasRecordingPermission(),
-            serverId = if (intent.hasExtra(EXTRA_SERVER)) {
-                intent.getIntExtra(EXTRA_SERVER, ServerManager.SERVER_ID_ACTIVE)
-            } else {
-                null
-            },
-            pipelineId = if (intent.hasExtra(EXTRA_PIPELINE)) {
-                intent.getStringExtra(EXTRA_PIPELINE) ?: AssistViewModelBase.PIPELINE_LAST_USED
-            } else {
-                AssistViewModelBase.PIPELINE_LAST_USED
-            },
-            startListening = if (intent.hasExtra(EXTRA_START_LISTENING)) {
-                intent.getBooleanExtra(EXTRA_START_LISTENING, true)
-            } else if (intent.action == Intent.ACTION_VOICE_COMMAND) {
-                // Always start listening if triggered via the voice command (e.g., from a BT headset).
-                true
-            } else {
-                null
-            },
+            serverId = intent.serverId(),
+            pipelineId = intent.pipelineId(),
+            startListening = intent.startListening(),
             launchTrigger = intent.launchTrigger(),
         )
     }
@@ -272,3 +251,20 @@ class AssistActivity : BaseActivity() {
  */
 internal fun Intent.isSystemAssistantLaunch(): Boolean =
     getBooleanExtra(EXTRA_FROM_SYSTEM_ASSISTANT, false) || action in SYSTEM_ASSISTANT_ACTIONS
+
+private fun Intent.serverId(): Int? = if (hasExtra(EXTRA_SERVER)) {
+    getIntExtra(EXTRA_SERVER, ServerManager.SERVER_ID_ACTIVE)
+} else {
+    null
+}
+
+private fun Intent.pipelineId(): String = getStringExtra(EXTRA_PIPELINE) ?: AssistViewModelBase.PIPELINE_LAST_USED
+
+private fun Intent.startListening(): Boolean? = if (hasExtra(EXTRA_START_LISTENING)) {
+    getBooleanExtra(EXTRA_START_LISTENING, true)
+} else if (action == Intent.ACTION_VOICE_COMMAND) {
+    // Always start listening if triggered via the voice command (e.g., from a BT headset).
+    true
+} else {
+    null
+}
