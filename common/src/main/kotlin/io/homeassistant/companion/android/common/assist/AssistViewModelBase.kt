@@ -132,9 +132,19 @@ abstract class AssistViewModelBase(
     abstract fun getInput(): AssistInputMode?
     abstract fun setInput(inputMode: AssistInputMode)
 
+    /** Pipeline runs that can still be going, each collecting its own events. */
+    private val pipelineRuns = mutableListOf<Job>()
+
+    /**
+     * Forgets the conversation kept with the server. Pipeline runs that are still going are
+     * cancelled, so they cannot write into what replaces their conversation.
+     */
     protected fun clearPipelineData() {
+        pipelineRuns.forEach { it.cancel() }
+        pipelineRuns.clear()
         binaryHandlerId = null
         conversationId = null
+        currentPathBeingPlayed = null
     }
 
     private var currentPlayAudioJob: Job? = null
@@ -164,7 +174,8 @@ abstract class AssistViewModelBase(
         onEvent: (AssistEvent) -> Unit,
     ) {
         val isVoice = text == null
-        viewModelScope.launch {
+        pipelineRuns.removeAll { it.isCompleted }
+        pipelineRuns += viewModelScope.launch {
             val flow = try {
                 if (isVoice) {
                     serverManager.webSocketRepository(selectedServerId).runAssistPipelineForVoice(

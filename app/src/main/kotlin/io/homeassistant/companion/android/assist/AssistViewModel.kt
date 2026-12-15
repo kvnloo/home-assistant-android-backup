@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -175,6 +176,8 @@ class AssistViewModel internal constructor(
         startListening: Boolean?,
         launchTrigger: AssistTrigger,
     ) {
+        // Whatever the replaced session was recording is not for this one
+        stopRecording(sendRecorded = false)
         wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
         sessionTrigger = launchTrigger
         filteredServerId = serverId
@@ -197,19 +200,20 @@ class AssistViewModel internal constructor(
 
         startProactiveRecording(pipelineId)
         setPipelineIfSupported(pipelineId)
+        if (inputMode != AssistInputMode.VOICE_ACTIVE && inputMode != AssistInputMode.VOICE_INACTIVE) {
+            // The setup ended blocked or without voice input: stop the recording started before the
+            // checks, and do not wait for a wake word confirmation that will not come
+            stopRecording()
+            abandonWakeWordLaunch()
+        }
 
-        loadPipelines()
         userCanManagePipelines = serverManager.getServer()?.user?.isAdmin == true
+        loadPipelines()
     }
 
     /** Sets the pipeline asked by the launch, or blocks Assist when the server does not support it. */
     private suspend fun setPipelineIfSupported(pipelineId: String?) {
-        val supported = checkSupport()
-        if (supported != true) {
-            stopRecording()
-            abandonWakeWordLaunch()
-        }
-        when (supported) {
+        when (checkSupport()) {
             null -> blockWith(app.getString(commonR.string.assist_connnect))
 
             false -> blockWith(
@@ -295,12 +299,8 @@ class AssistViewModel internal constructor(
             recorderAutoStart = true
             return
         }
-        if (clearConversation) {
-            _conversation.clear()
-            _conversation.add(startMessage)
-            // The conversation kept by the server must not cross the lock screen either
-            clearPipelineData()
-        }
+        // The conversation kept by the server must not cross the lock screen either
+        if (clearConversation) resetConversation()
         // The wake word and the system assistant ask to listen, even if the keyboard was used last
         if (inputMode == AssistInputMode.TEXT) inputMode = AssistInputMode.VOICE_INACTIVE
         if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
@@ -319,14 +319,21 @@ class AssistViewModel internal constructor(
         startListening: Boolean?,
         launchTrigger: AssistTrigger,
     ) {
-        stopRecording(sendRecorded = false)
         stopPlayback()
         abandonWakeWordLaunch()
         inputMode = null
+        resetConversation()
+        _pipelines.clear()
+        allPipelines.clear()
+        startSession(serverId, pipelineId, startListening, launchTrigger)
+    }
+
+    /** Starts a new conversation, on the screen and with the server. A response still running is dropped. */
+    private fun resetConversation() {
         _conversation.clear()
         _conversation.add(startMessage)
-        _pipelines.clear()
-        startSession(serverId, pipelineId, startListening, launchTrigger)
+        clearPipelineData()
+        isResponseStreaming = false
     }
 
     /**
@@ -397,16 +404,20 @@ class AssistViewModel internal constructor(
             } else {
                 serverManager.webSocketRepository(selectedServerId).getConfig()?.components?.contains("assist_pipeline")
             }
+        } catch (e: CancellationException) {
+            // It is an IllegalStateException too
+            throw e
         } catch (e: IllegalStateException) {
             Timber.e(e, "Failed to check support")
             false
         }
     }
 
-    private suspend fun loadPipelines() {
+    /** Loads the pipelines of the servers of the session, as part of its setup. */
+    private suspend fun loadPipelines() = coroutineScope {
         val serverIds = filteredServerId?.let { listOf(it) } ?: serverManager.servers().map { it.id }
         serverIds.forEach { serverId ->
-            viewModelScope.launch {
+            launch {
                 val server = serverManager.getServer(serverId)
                 val serverPipelines = try {
                     serverManager.webSocketRepository(serverId).getAssistPipelines()
@@ -418,9 +429,6 @@ class AssistViewModel internal constructor(
                 }
 
                 allPipelines[serverId] = serverPipelines?.pipelines ?: emptyList()
-                // The session can have been replaced by one for another server while loading
-                if (filteredServerId?.let { it != serverId } == true) return@launch
-                _pipelines.removeAll { it.serverId == serverId }
                 _pipelines.addAll(
                     serverPipelines?.pipelines.orEmpty().map {
                         AssistUiPipeline(
@@ -471,9 +479,7 @@ class AssistViewModel internal constructor(
                 Timber.e(e, "Failed to set last used pipeline")
             }
 
-            _conversation.clear()
-            _conversation.add(startMessage)
-            clearPipelineData()
+            resetConversation()
             if (hasMicrophone && it.sttEngine != null) {
                 if (recorderAutoStart && (hasPermission || requestSilently)) {
                     inputMode = AssistInputMode.VOICE_INACTIVE
@@ -586,7 +592,6 @@ class AssistViewModel internal constructor(
         val haMessage = AssistMessage.placeholder(isInput = false)
         if (!isVoice) _conversation.add(haMessage)
         var message = if (isVoice) userMessage else haMessage
-        var response = haMessage
 
         // Capture and clear wake word phrase - it should only be sent once for the initial command
         val wakeWord = wakeWordPhrase.also { wakeWordPhrase = null }
@@ -618,7 +623,7 @@ class AssistViewModel internal constructor(
                     restartInactivityTimer()
                 }
 
-                is AssistEvent.MessageChunk -> response = onResponseChunk(event.chunk, response)
+                is AssistEvent.MessageChunk -> onResponseChunk(event.chunk, placeholder = haMessage)
 
                 is AssistEvent.PipelineStarted -> { /* handled below */ }
 
@@ -642,16 +647,15 @@ class AssistViewModel internal constructor(
         }
     }
 
-    /**
-     * Adds a streamed [chunk] to [response] and returns the updated response. Ignored when the
-     * response is no longer the last message, which means its conversation was replaced.
-     */
-    private fun onResponseChunk(chunk: String, response: AssistMessage): AssistMessage {
-        if (_conversation.lastOrNull() !== response) return response
+    /** Adds a streamed [chunk] to the response, which replaces its [placeholder] on the first one. */
+    private fun onResponseChunk(chunk: String, placeholder: AssistMessage) {
         isResponseStreaming = true
-        val updated = response.copy(message = if (response.isPlaceholder) chunk else response.message + chunk)
-        _conversation[_conversation.lastIndex] = updated
-        return updated
+        val lastMessage = _conversation.last()
+        _conversation[_conversation.lastIndex] = if (lastMessage == placeholder) {
+            lastMessage.copy(message = chunk)
+        } else {
+            lastMessage.copy(message = lastMessage.message + chunk)
+        }
     }
 
     fun setPermissionInfo(hasPermission: Boolean, callback: () -> Unit) {
@@ -704,7 +708,9 @@ class AssistViewModel internal constructor(
         wakeWordJob?.cancel()
         // Both can have started again between the screen being paused and stopped
         inactivityTimerJob?.cancel()
-        stopRecording()
+        // onPause already stopped the recording and may still be sending its audio: stop again only
+        // if a follow-up question restarted it since
+        if (inputMode == AssistInputMode.VOICE_ACTIVE) stopRecording()
         // The background listener stops itself when it opens Assist. An Assist that was first
         // opened without a wake word has no listener of its own to resume it once hidden.
         wakeWordListeningUseCase.resumeListening()

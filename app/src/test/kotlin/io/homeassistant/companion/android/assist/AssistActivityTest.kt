@@ -6,12 +6,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry.getInstrumentation
+import app.cash.turbine.turbineScope
 import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
 import dagger.hilt.android.testing.UninstallModules
-import io.homeassistant.companion.android.assist.service.WakeWordCommand
 import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
 import io.homeassistant.companion.android.common.data.servers.ServerManager
@@ -20,14 +20,11 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import javax.inject.Inject
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import org.junit.Rule
 import org.junit.Test
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -119,21 +116,18 @@ class AssistActivityTest {
     }
 
     @Test
-    fun `Given Assist shown when the configuration changes then the background listener is not resumed`() {
+    fun `Given Assist shown when the configuration changes then the background listener is not resumed`() = runTest {
         hiltRule.inject()
-        val commands = mutableListOf<WakeWordCommand>()
-        val collection = CoroutineScope(Dispatchers.Unconfined).launch {
-            wakeWordListeningUseCase.commands.toList(commands)
-        }
-        try {
+        turbineScope {
+            val commands = wakeWordListeningUseCase.commands.testIn(backgroundScope)
             launchAssist { scenario ->
                 scenario.recreate()
                 idleMainLooper()
 
-                assertEquals(emptyList<WakeWordCommand>(), commands)
+                commands.expectNoEvents()
             }
-        } finally {
-            collection.cancel()
+            // Closing Assist resumes the background listener
+            commands.cancelAndIgnoreRemainingEvents()
         }
     }
 
