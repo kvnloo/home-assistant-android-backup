@@ -323,6 +323,37 @@ class AssistViewModelBaseTest {
     }
 
     @Test
+    fun `Given a recording still capturing When a new one starts Then only the new one captures audio`() = runTest {
+        val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
+        viewModel.setupRecorder()
+        advanceUntilIdle()
+
+        viewModel.setupRecorder()
+        advanceUntilIdle()
+        assertEquals(1, audioDataFlow.subscriptionCount.value)
+
+        viewModel.callStopRecording(sendRecorded = false)
+        advanceUntilIdle()
+        assertEquals(0, audioDataFlow.subscriptionCount.value)
+    }
+
+    @Test
+    fun `Given a first run without response yet When a new one starts Then it continues the same conversation`() = runTest {
+        val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+        pipelineEventsFlow.emit(createRunStartEvent(handlerId = 42, conversationId = "test-conv"))
+        advanceUntilIdle()
+
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) {
+            webSocketRepository.runAssistPipelineForVoice(any(), any(), any(), conversationId = "test-conv", any())
+        }
+    }
+
+    @Test
     fun `Given a recording stopped before STT_START When a new one starts Then the stopped one still ends on the server`() = runTest {
         val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
         viewModel.setupRecorder()
@@ -645,13 +676,14 @@ class AssistViewModelBaseTest {
         assertEquals("WebSocket disconnected", viewModel.receivedErrors.first().message)
     }
 
-    private fun createRunStartEvent(handlerId: Int): AssistPipelineEvent {
+    private fun createRunStartEvent(handlerId: Int, conversationId: String? = null): AssistPipelineEvent {
         return AssistPipelineEvent(
             type = AssistPipelineEventType.RUN_START,
             data = AssistPipelineRunStart(
                 pipeline = "test-pipeline",
                 language = "en",
                 runnerData = mapOf("stt_binary_handler_id" to handlerId),
+                conversationId = conversationId,
             ),
         )
     }

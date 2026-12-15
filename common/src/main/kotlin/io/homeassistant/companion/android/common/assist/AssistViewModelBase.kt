@@ -253,6 +253,8 @@ abstract class AssistViewModelBase(
     }
 
     private fun handleRunStart(data: AssistPipelineRunStart?, isVoice: Boolean, onEvent: (AssistEvent) -> Unit) {
+        // Known before the response, so a run that interrupts this one continues the same conversation
+        data?.conversationId?.let { conversationId = it }
         if (!isVoice) return
 
         pipelineTimeout = data.mediaTimeout()
@@ -373,6 +375,8 @@ abstract class AssistViewModelBase(
     @VisibleForTesting(otherwise = PROTECTED)
     fun setupRecorder(onError: (Throwable) -> Unit, beforeRecording: suspend () -> Unit = {}) {
         Timber.d("Setting up recorder")
+        // Nothing could stop a capture still running once its job is replaced
+        producerJob?.cancel()
         // The sender of a previous recording that never got ready would wait for it forever
         sttReady?.cancel()
         val sttReadyDeferred = CompletableDeferred<Int>()

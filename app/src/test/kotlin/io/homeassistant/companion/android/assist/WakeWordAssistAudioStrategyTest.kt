@@ -21,6 +21,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.toList
@@ -236,7 +237,7 @@ class WakeWordAssistAudioStrategyTest {
             coVerifyOrder {
                 // Stopping first lets a previous collection resume the background listener before it is stopped
                 listener.stop()
-                wakeWordListeningUseCase.stopListening()
+                wakeWordListeningUseCase.stopListeningAndWait()
                 listener.start(any(), any(), any())
             }
         }
@@ -255,6 +256,21 @@ class WakeWordAssistAudioStrategyTest {
         }
     }
 
+    @Test
+    fun `Given the background listener still stopping When wakeWordDetected collected Then listener waits for it`() = runTest {
+        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
+        val backgroundStopped = CompletableDeferred<Unit>()
+        coEvery { wakeWordListeningUseCase.stopListeningAndWait() } coAnswers { backgroundStopped.await() }
+
+        strategy.wakeWordDetected.test {
+            coVerify(exactly = 0) { listener.start(any(), any(), any()) }
+
+            backgroundStopped.complete(Unit)
+
+            coVerify(exactly = 1) { listener.start(any(), any(), any()) }
+        }
+    }
+
     private suspend fun assertDoesNotTakeOverFromBackgroundListener() {
         coEvery { assistConfigManager.getAvailableModels() } returns availableModels
 
@@ -262,7 +278,7 @@ class WakeWordAssistAudioStrategyTest {
             expectNoEvents()
         }
 
-        verify(exactly = 0) { wakeWordListeningUseCase.stopListening() }
+        coVerify(exactly = 0) { wakeWordListeningUseCase.stopListeningAndWait() }
         coVerify(exactly = 0) { listener.start(any(), any(), any()) }
     }
 }

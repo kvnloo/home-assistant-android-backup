@@ -70,8 +70,7 @@ class WakeWordAssistAudioStrategy @Inject constructor(
      * nothing is detected when the wake word is disabled, and the selected model is used. Like the
      * background service, it only listens while the app is the default assistant and can record audio.
      *
-     * The collector's [kotlinx.coroutines.CoroutineScope] (from [callbackFlow]) is used as
-     * the listener's scope — when the collection is canceled.
+     * The listener runs in the scope of the collection, so it stops when the collection is cancelled.
      */
     @SuppressLint("MissingPermission")
     override val wakeWordDetected: Flow<String> = callbackFlow {
@@ -84,7 +83,7 @@ class WakeWordAssistAudioStrategy @Inject constructor(
         // A previous collection can still be stopping: wait for it to report its stop
         // before stopping the background listener
         listener.stop()
-        wakeWordListeningUseCase.stopListening()
+        wakeWordListeningUseCase.stopListeningAndWait()
         listener.start(coroutineScope = this, modelConfig = model)
 
         detections.collect {

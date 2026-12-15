@@ -303,23 +303,46 @@ class AssistViewModel @VisibleForTesting internal constructor(
             replaceSession(serverId, pipelineId, startListening, launchTrigger)
             return
         }
+        // The conversation kept by the server must not cross the lock screen either
+        if (clearConversation && inputMode != null) resetConversation()
+        continueSession(launchTrigger)
+    }
+
+    /** Listens in the current session for a hands-free [trigger], if its pipeline supports voice. */
+    private fun continueSession(trigger: AssistTrigger) {
         if (inputMode == null) {
-            // Still setting up: the setup listens for this launch once the pipeline is ready
-            sessionTrigger = launchTrigger
-            wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
+            // Still setting up: the setup listens for this trigger once the pipeline is ready
+            sessionTrigger = trigger
+            wakeWordPhrase = (trigger as? AssistTrigger.WakeWord)?.phrase
             recorderAutoStart = true
             return
         }
-        // The conversation kept by the server must not cross the lock screen either
-        if (clearConversation) resetConversation()
         // The wake word and the system assistant ask to listen, even if the keyboard was used last
         if (inputMode == AssistInputMode.TEXT) inputMode = AssistInputMode.VOICE_INACTIVE
         if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
-            sessionTrigger = launchTrigger
-            if (launchTrigger is AssistTrigger.WakeWord && inputMode == AssistInputMode.VOICE_INACTIVE) {
-                wakeWordPhrase = launchTrigger.phrase
+            sessionTrigger = trigger
+            if (trigger is AssistTrigger.WakeWord && inputMode == AssistInputMode.VOICE_INACTIVE) {
+                wakeWordPhrase = trigger.phrase
             }
-            onMicrophoneInput(trigger = sessionTrigger)
+            onMicrophoneInput(trigger = trigger)
+        }
+    }
+
+    /** Listens after the screen itself heard the wake word, unless it is already listening. */
+    private fun onWakeWordDetected(phrase: String) {
+        val trigger = AssistTrigger.WakeWord(phrase)
+        when (inputMode) {
+            AssistInputMode.VOICE_ACTIVE -> Unit
+
+            // Nothing to continue, try to set it up again
+            AssistInputMode.BLOCKED -> replaceSession(
+                serverId = filteredServerId,
+                pipelineId = PIPELINE_LAST_USED,
+                startListening = true,
+                launchTrigger = trigger,
+            )
+
+            else -> continueSession(trigger)
         }
     }
 
@@ -333,6 +356,8 @@ class AssistViewModel @VisibleForTesting internal constructor(
         stopPlayback()
         abandonWakeWordLaunch()
         inputMode = null
+        selectedPipeline = null
+        currentPipeline = null
         resetConversation()
         _pipelines.clear()
         allPipelines.clear()
@@ -705,12 +730,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
         restartInactivityTimer()
         if (wakeWordJob?.isActive == true) return
         wakeWordJob = viewModelScope.launch {
-            audioStrategy.wakeWordDetected.collect { detectedPhrase ->
-                if (inputMode != AssistInputMode.VOICE_ACTIVE) {
-                    wakeWordPhrase = detectedPhrase
-                    onMicrophoneInput(trigger = AssistTrigger.WakeWord(detectedPhrase))
-                }
-            }
+            audioStrategy.wakeWordDetected.collect(::onWakeWordDetected)
         }
     }
 
