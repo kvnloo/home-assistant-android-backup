@@ -16,6 +16,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.As
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineListResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineRunStart
+import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineSttEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineTtsEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.ConversationResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.ConversationSpeechPlainResponse
@@ -200,6 +201,19 @@ class AssistViewModelTest {
                 UrlState.HasUrl(URL("http://test-ha.local")),
             )
             every { audioUrlPlayer.playAudio(any(), any(), any()) } returns playbackStates
+        }
+
+        /** Only the first run gets [pipelineEvents], the next one does not receive any event. */
+        private fun setupVoicePipelineWithNextRun() {
+            coEvery {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            } returns pipelineEvents andThen MutableSharedFlow()
+        }
+
+        private suspend fun emitSttEnd() {
+            pipelineEvents.emit(
+                AssistPipelineEvent(AssistPipelineEventType.STT_END, AssistPipelineSttEnd(mapOf("text" to "Hi"))),
+            )
         }
 
         private suspend fun emitIntentEnd() {
@@ -443,6 +457,21 @@ class AssistViewModelTest {
             advanceTimeBy(CLOSE_INACTIVE)
             runCurrent()
             assertTrue(viewModel.shouldFinish)
+        }
+
+        @Test
+        fun `Given a turn without a response yet when the microphone starts a new one then nothing waits for that response`() = runTest {
+            setupVoicePipelineWithNextRun()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            runCurrent()
+            assertTrue(viewModel.conversation.last().isPlaceholder)
+
+            viewModel.onMicrophoneInput(AssistTrigger.ScreenUi)
+            runCurrent()
+
+            assertEquals("Hi", viewModel.conversation.last().message)
         }
 
         @Test
