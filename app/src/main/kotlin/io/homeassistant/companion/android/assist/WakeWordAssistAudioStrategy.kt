@@ -1,7 +1,13 @@
 package io.homeassistant.companion.android.assist
 
+import android.Manifest
 import android.annotation.SuppressLint
-import android.media.AudioManager
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
+import dagger.hilt.android.qualifiers.ApplicationContext
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.wakeword.MicroWakeWordModelConfig
 import io.homeassistant.companion.android.assist.wakeword.WakeWordListenerFactory
 import io.homeassistant.companion.android.common.assist.AssistAudioFocus
@@ -9,6 +15,8 @@ import io.homeassistant.companion.android.common.assist.AssistAudioFocusImpl
 import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
 import io.homeassistant.companion.android.common.util.VoiceAudioRecorder
 import io.homeassistant.companion.android.settings.assist.AssistConfigManager
+import io.homeassistant.companion.android.settings.assist.DefaultAssistantManager
+import javax.inject.Inject
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -26,32 +34,20 @@ import timber.log.Timber
  * pipeline can collect concurrently without creating multiple recorder instances.
  *
  * The [wakeWordDetected] flow controls the listener's lifecycle: collecting it starts
- * the listener, and cancelling the collection stops it and releases all resources.
+ * the listener, and cancelling the collection stops it and releases all resources. The listener
+ * takes over from the background wake word service, which is stopped meanwhile.
  *
- * @param voiceAudioRecorder Shared voice recorder
- * @param wakeWordListenerFactory Factory to create the wake word listener
- * @param assistConfigManager Assist configuration manager
- * @param wakeWordPhrase Wake word phrase from an external source.
- *   When provided, the model whose [MicroWakeWordModelConfig.wakeWord] matches this phrase is
- *   used for detection.
- * @param audioManager System audio manager for focus management. When `null`, focus
- *   requests are no-ops.
- * @param onListenerStart Called each time the listener is about to start. Callers can use this
- *   to stop other audio operations (e.g. a background wake word service).
- * @param onListenerStopped Called when the listener is fully stopped. Callers can use
- *   this to resume other audio operations (e.g. a background wake word service).
+ * It must not be shared: it holds the listener of a single Assist screen.
  */
-@Suppress("LongParameterList")
-class WakeWordAssistAudioStrategy(
+class WakeWordAssistAudioStrategy @Inject constructor(
+    @ApplicationContext private val context: Context,
     voiceAudioRecorder: VoiceAudioRecorder,
     wakeWordListenerFactory: WakeWordListenerFactory,
     private val assistConfigManager: AssistConfigManager,
-    private val wakeWordPhrase: String,
-    audioManager: AudioManager? = null,
-    onListenerStart: () -> Unit = {},
-    onListenerStopped: () -> Unit = {},
+    private val defaultAssistantManager: DefaultAssistantManager,
+    private val wakeWordListeningUseCase: WakeWordListeningUseCase,
 ) : AssistAudioStrategy,
-    AssistAudioFocus by AssistAudioFocusImpl(audioManager) {
+    AssistAudioFocus by AssistAudioFocusImpl(context.getSystemService()) {
 
     private val detections = MutableSharedFlow<String>(
         extraBufferCapacity = 1,
@@ -63,31 +59,32 @@ class WakeWordAssistAudioStrategy(
             onWakeWordDetected = { modelConfig ->
                 detections.tryEmit(modelConfig.wakeWord)
             },
-            onListenerStopped = { onListenerStopped() },
+            onListenerStopped = { wakeWordListeningUseCase.resumeListening() },
         )
     }
 
     override val audioData: Flow<ShortArray> = voiceAudioRecorder.audioData
 
     /**
-     * Cold flow that starts the wake word listener when collected.
+     * Cold flow that starts the wake word listener when collected, with the settings at that time:
+     * nothing is detected when the wake word is disabled, and the selected model is used. Like the
+     * background service, it only listens while the app is the default assistant and can record audio.
      *
      * The collector's [kotlinx.coroutines.CoroutineScope] (from [callbackFlow]) is used as
      * the listener's scope — when the collection is canceled.
      */
     @SuppressLint("MissingPermission")
     override val wakeWordDetected: Flow<String> = callbackFlow {
-        if (!assistConfigManager.isWakeWordEnabled()) {
-            // Disabled in the settings since this screen was opened
+        val model = if (canDetectWakeWord()) selectedModel() else null
+        if (model == null) {
             awaitClose()
             return@callbackFlow
         }
-        val model = resolveModelFromPhrase()
 
         // A previous collection can still be stopping: wait for it to report its stop
-        // before invoking onListenerStart
+        // before stopping the background listener
         listener.stop()
-        onListenerStart()
+        wakeWordListeningUseCase.stopListening()
         listener.start(coroutineScope = this, modelConfig = model)
 
         detections.collect {
@@ -95,22 +92,17 @@ class WakeWordAssistAudioStrategy(
         }
     }
 
-    /**
-     * Resolves the [MicroWakeWordModelConfig] to use for wake word detection.
-     *
-     * When [wakeWordPhrase] is set, searches available models for a matching
-     * [MicroWakeWordModelConfig.wakeWord]. If no match is found or no phrase was provided,
-     * falls back to the first available model.
-     */
-    private suspend fun resolveModelFromPhrase(): MicroWakeWordModelConfig {
-        val model = assistConfigManager.getAvailableModels().find { it.wakeWord == wakeWordPhrase }
-        return if (model != null) {
-            Timber.d("Resolved wake word model from phrase: '${model.wakeWord}'")
-            model
-        } else {
-            val firstModel = assistConfigManager.getAvailableModels().first()
-            Timber.w("Could not resolve wake word model for phrase: '$wakeWordPhrase' falling back to $firstModel")
-            firstModel
-        }
+    /** The setting stays enabled when the assistant role or the permission is lost, so they are checked too. */
+    private suspend fun canDetectWakeWord(): Boolean = assistConfigManager.isWakeWordEnabled() &&
+        defaultAssistantManager.isDefaultAssistant() &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+
+    /** The model selected in the settings, or the first available one if none is selected. */
+    private suspend fun selectedModel(): MicroWakeWordModelConfig? {
+        val model = assistConfigManager.getSelectedWakeWordModel()
+            ?: assistConfigManager.getAvailableModels().firstOrNull()
+        if (model == null) Timber.w("No wake word model available, not listening")
+        return model
     }
 }

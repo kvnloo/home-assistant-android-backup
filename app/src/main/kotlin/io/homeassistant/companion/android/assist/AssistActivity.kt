@@ -19,7 +19,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
-import dagger.hilt.android.lifecycle.withCreationCallback
 import io.homeassistant.companion.android.BaseActivity
 import io.homeassistant.companion.android.assist.ui.AssistSheet
 import io.homeassistant.companion.android.common.assist.AssistViewModelBase
@@ -29,7 +28,6 @@ import io.homeassistant.companion.android.common.util.SdkVersion
 import io.homeassistant.companion.android.frontend.navigation.FrontendTarget
 import io.homeassistant.companion.android.launch.LaunchActivity
 import io.homeassistant.companion.android.launch.intentLaunchWithNavigateTo
-import javax.inject.Inject
 import kotlinx.coroutines.launch
 
 private const val EXTRA_SERVER = "server"
@@ -42,22 +40,7 @@ private val SYSTEM_ASSISTANT_ACTIONS =
 @AndroidEntryPoint
 class AssistActivity : BaseActivity() {
 
-    @Inject
-    lateinit var audioStrategyFactory: AssistAudioStrategyFactory
-
-    private val wakeWordPhrase: String? by lazy {
-        intent.getStringExtra(EXTRA_FROM_WAKE_WORD_PHRASE)
-    }
-
-    private val viewModel: AssistViewModel by viewModels(
-        extrasProducer = {
-            defaultViewModelCreationExtras.withCreationCallback<AssistViewModel.Factory> { factory ->
-                factory.create(audioStrategyFactory.create(applicationContext, wakeWordPhrase)).apply {
-                    initializeFromIntent()
-                }
-            }
-        },
-    )
+    private val viewModel: AssistViewModel by viewModels()
 
     private var contextIsLocked = true
 
@@ -94,6 +77,8 @@ class AssistActivity : BaseActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Only sets up a new ViewModel, the one kept across a configuration change already has its session
+        viewModel.initializeFromIntent()
         updateShowWhenLocked()
 
         if (savedInstanceState == null) {
@@ -221,7 +206,7 @@ class AssistActivity : BaseActivity() {
         }
     }
 
-    /** Initializes a new ViewModel from the intent that launched Assist. */
+    /** Sets up the session of a new ViewModel from the intent that launched Assist. */
     private fun AssistViewModel.initializeFromIntent() {
         initialize(
             hasPermission = hasRecordingPermission(),

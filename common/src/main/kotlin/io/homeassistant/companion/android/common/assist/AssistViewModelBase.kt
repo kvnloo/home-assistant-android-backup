@@ -373,6 +373,8 @@ abstract class AssistViewModelBase(
     @VisibleForTesting(otherwise = PROTECTED)
     fun setupRecorder(onError: (Throwable) -> Unit, beforeRecording: suspend () -> Unit = {}) {
         Timber.d("Setting up recorder")
+        // The sender of a previous recording that never got ready would wait for it forever
+        sttReady?.cancel()
         val sttReadyDeferred = CompletableDeferred<Int>()
         sttReady = sttReadyDeferred
         // A previous recording can still be sending its audio, its handler is not for this one

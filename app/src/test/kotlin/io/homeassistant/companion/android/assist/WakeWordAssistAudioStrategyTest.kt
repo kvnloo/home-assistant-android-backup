@@ -1,18 +1,26 @@
 package io.homeassistant.companion.android.assist
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import app.cash.turbine.test
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.wakeword.MicroWakeWordModelConfig
 import io.homeassistant.companion.android.assist.wakeword.WakeWordListener
 import io.homeassistant.companion.android.assist.wakeword.WakeWordListenerFactory
 import io.homeassistant.companion.android.assist.wakeword.WakeWordListenerStopReason
 import io.homeassistant.companion.android.common.util.VoiceAudioRecorder
 import io.homeassistant.companion.android.settings.assist.AssistConfigManager
+import io.homeassistant.companion.android.settings.assist.DefaultAssistantManager
 import io.homeassistant.companion.android.util.microWakeWordModelConfigs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.toList
@@ -32,10 +40,20 @@ class WakeWordAssistAudioStrategyTest {
     private lateinit var wakeWordListenerFactory: WakeWordListenerFactory
     private lateinit var assistConfigManager: AssistConfigManager
     private lateinit var listener: WakeWordListener
+    private val context: Context = mockk(relaxed = true) {
+        every { getSystemService(AudioManager::class.java) } returns null
+        every { checkPermission(Manifest.permission.RECORD_AUDIO, any(), any()) } returns
+            PackageManager.PERMISSION_GRANTED
+    }
+    private val defaultAssistantManager: DefaultAssistantManager = mockk {
+        every { isDefaultAssistant() } returns true
+    }
+    private val wakeWordListeningUseCase: WakeWordListeningUseCase = mockk(relaxUnitFun = true)
     private lateinit var strategy: WakeWordAssistAudioStrategy
     private lateinit var audioFlow: MutableSharedFlow<ShortArray>
 
     private val onWakeWordDetectedSlot = slot<(MicroWakeWordModelConfig) -> Unit>()
+    private val onListenerStoppedSlot = slot<(WakeWordListenerStopReason) -> Unit>()
 
     private val availableModels = microWakeWordModelConfigs
 
@@ -51,19 +69,22 @@ class WakeWordAssistAudioStrategyTest {
                 create(
                     onWakeWordDetected = capture(onWakeWordDetectedSlot),
                     onListenerReady = any(),
-                    onListenerStopped = any(),
+                    onListenerStopped = capture(onListenerStoppedSlot),
                 )
             } returns listener
         }
         assistConfigManager = mockk {
             coEvery { isWakeWordEnabled() } returns true
+            coEvery { getSelectedWakeWordModel() } returns null
         }
 
         strategy = WakeWordAssistAudioStrategy(
+            context = context,
             voiceAudioRecorder = voiceAudioRecorder,
             wakeWordListenerFactory = wakeWordListenerFactory,
             assistConfigManager = assistConfigManager,
-            wakeWordPhrase = "",
+            defaultAssistantManager = defaultAssistantManager,
+            wakeWordListeningUseCase = wakeWordListeningUseCase,
         )
     }
 
@@ -98,7 +119,7 @@ class WakeWordAssistAudioStrategyTest {
     }
 
     @Test
-    fun `Given no phrase When wakeWordDetected collected Then listener starts with first available model`() = runTest {
+    fun `Given no model selected When wakeWordDetected collected Then listener starts with first available model`() = runTest {
         coEvery { assistConfigManager.getAvailableModels() } returns availableModels
 
         strategy.wakeWordDetected.test {
@@ -107,35 +128,27 @@ class WakeWordAssistAudioStrategyTest {
     }
 
     @Test
-    fun `Given phrase matches available model When wakeWordDetected collected Then listener starts with matched model`() = runTest {
-        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
+    fun `Given the selected model changed When wakeWordDetected collected again Then listener starts with the new model`() = runTest {
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns availableModels[0] andThen availableModels[1]
 
-        val strategyWithPhrase = WakeWordAssistAudioStrategy(
-            voiceAudioRecorder = voiceAudioRecorder,
-            wakeWordListenerFactory = wakeWordListenerFactory,
-            assistConfigManager = assistConfigManager,
-            wakeWordPhrase = availableModels[1].wakeWord,
-        )
-
-        strategyWithPhrase.wakeWordDetected.test {
-            coVerify { listener.start(coroutineScope = any(), modelConfig = availableModels[1]) }
+        strategy.wakeWordDetected.test {
+            coVerify(exactly = 1) { listener.start(coroutineScope = any(), modelConfig = availableModels[0]) }
+            cancelAndConsumeRemainingEvents()
+        }
+        strategy.wakeWordDetected.test {
+            coVerify(exactly = 1) { listener.start(coroutineScope = any(), modelConfig = availableModels[1]) }
         }
     }
 
     @Test
-    fun `Given unknown phrase When wakeWordDetected collected Then listener starts with first available model as fallback`() = runTest {
-        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
+    fun `Given no model available When wakeWordDetected collected Then listener does not start`() = runTest {
+        coEvery { assistConfigManager.getAvailableModels() } returns emptyList()
 
-        val strategyWithUnknownPhrase = WakeWordAssistAudioStrategy(
-            voiceAudioRecorder = voiceAudioRecorder,
-            wakeWordListenerFactory = wakeWordListenerFactory,
-            assistConfigManager = assistConfigManager,
-            wakeWordPhrase = "unknown_wake_word",
-        )
-
-        strategyWithUnknownPhrase.wakeWordDetected.test {
-            coVerify { listener.start(coroutineScope = any(), modelConfig = availableModels[0]) }
+        strategy.wakeWordDetected.test {
+            expectNoEvents()
         }
+
+        coVerify(exactly = 0) { listener.start(any(), any(), any()) }
     }
 
     @Test
@@ -190,52 +203,66 @@ class WakeWordAssistAudioStrategyTest {
     }
 
     @Test
-    fun `Given onListenerStart callback When wakeWordDetected collected Then calls it after the previous stop and before starting the listener`() = runTest {
-        val events = mutableListOf<String>()
-        // Stopping first lets a previous collection report its stop before onListenerStart
-        coEvery { listener.stop() } coAnswers { events += "listener stopped" }
-        coEvery { listener.start(any(), any(), any()) } coAnswers { events += "listener started" }
-        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
-        val strategyUnderTest = WakeWordAssistAudioStrategy(
-            voiceAudioRecorder = voiceAudioRecorder,
-            wakeWordListenerFactory = wakeWordListenerFactory,
-            assistConfigManager = assistConfigManager,
-            wakeWordPhrase = "",
-            onListenerStart = { events += "onListenerStart" },
-        )
+    fun `Given the app is not the default assistant When wakeWordDetected collected Then nothing listens`() = runTest {
+        every { defaultAssistantManager.isDefaultAssistant() } returns false
 
-        strategyUnderTest.wakeWordDetected.test {
-            assertEquals(listOf("listener stopped", "onListenerStart", "listener started"), events)
+        assertDoesNotTakeOverFromBackgroundListener()
+    }
+
+    @Test
+    fun `Given the microphone permission is missing When wakeWordDetected collected Then nothing listens`() = runTest {
+        every { context.checkPermission(Manifest.permission.RECORD_AUDIO, any(), any()) } returns
+            PackageManager.PERMISSION_DENIED
+
+        assertDoesNotTakeOverFromBackgroundListener()
+    }
+
+    @Test
+    fun `Given the microphone permission granted later When wakeWordDetected collected again Then listener starts`() = runTest {
+        every { context.checkPermission(Manifest.permission.RECORD_AUDIO, any(), any()) } returns
+            PackageManager.PERMISSION_DENIED andThen PackageManager.PERMISSION_GRANTED
+        assertDoesNotTakeOverFromBackgroundListener()
+
+        strategy.wakeWordDetected.test {
+            coVerify(exactly = 1) { listener.start(any(), any(), any()) }
         }
     }
 
     @Test
-    fun `Given onListenerStopped callback When strategy created Then passes it to listener factory`() = runTest {
-        val onListenerStoppedSlot = slot<(WakeWordListenerStopReason) -> Unit>()
-        val factoryWithStoppedCapture = mockk<WakeWordListenerFactory> {
-            every {
-                create(
-                    onWakeWordDetected = any(),
-                    onListenerReady = any(),
-                    onListenerStopped = capture(onListenerStoppedSlot),
-                )
-            } returns listener
-        }
-
-        var stoppedCalled = false
-        val strategyUnderTest = WakeWordAssistAudioStrategy(
-            voiceAudioRecorder = voiceAudioRecorder,
-            wakeWordListenerFactory = factoryWithStoppedCapture,
-            assistConfigManager = assistConfigManager,
-            wakeWordPhrase = "",
-            onListenerStopped = { stoppedCalled = true },
-        )
-
+    fun `Given a previous listener When wakeWordDetected collected Then the background listener is stopped between its stop and the new start`() = runTest {
         coEvery { assistConfigManager.getAvailableModels() } returns availableModels
 
-        strategyUnderTest.wakeWordDetected.test {
-            onListenerStoppedSlot.captured.invoke(WakeWordListenerStopReason.Stopped)
-            assertTrue(stoppedCalled, "onListenerStopped should be forwarded to the listener factory")
+        strategy.wakeWordDetected.test {
+            coVerifyOrder {
+                // Stopping first lets a previous collection resume the background listener before it is stopped
+                listener.stop()
+                wakeWordListeningUseCase.stopListening()
+                listener.start(any(), any(), any())
+            }
         }
+    }
+
+    @Test
+    fun `Given listener running When it stops Then the background listener is resumed`() = runTest {
+        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
+
+        strategy.wakeWordDetected.test {
+            verify(exactly = 0) { wakeWordListeningUseCase.resumeListening() }
+
+            onListenerStoppedSlot.captured.invoke(WakeWordListenerStopReason.Stopped)
+
+            verify(exactly = 1) { wakeWordListeningUseCase.resumeListening() }
+        }
+    }
+
+    private suspend fun assertDoesNotTakeOverFromBackgroundListener() {
+        coEvery { assistConfigManager.getAvailableModels() } returns availableModels
+
+        strategy.wakeWordDetected.test {
+            expectNoEvents()
+        }
+
+        verify(exactly = 0) { wakeWordListeningUseCase.stopListening() }
+        coVerify(exactly = 0) { listener.start(any(), any(), any()) }
     }
 }

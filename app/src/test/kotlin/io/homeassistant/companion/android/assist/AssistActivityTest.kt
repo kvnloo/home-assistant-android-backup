@@ -13,15 +13,15 @@ import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
 import dagger.hilt.android.testing.UninstallModules
 import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
-import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.di.ServerManagerModule
+import io.mockk.clearMocks
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import javax.inject.Inject
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
@@ -64,25 +64,14 @@ class AssistActivityTest {
 
     @BindValue
     @JvmField
-    val audioStrategyFactory: AssistAudioStrategyFactory = mockk {
-        every { create(any(), any()) } returns object : AssistAudioStrategy {
-            override val audioData: Flow<ShortArray> = emptyFlow()
-
-            override val wakeWordDetected: Flow<String> = flow {
-                listenerEvents += START
-                try {
-                    awaitCancellation()
-                } finally {
-                    listenerEvents += STOP
-                }
-            }
-
-            override fun requestFocus() {
-                // No-op for testing
-            }
-
-            override fun abandonFocus() {
-                // No-op for testing
+    val audioStrategy: WakeWordAssistAudioStrategy = mockk(relaxUnitFun = true) {
+        every { audioData } returns emptyFlow()
+        every { wakeWordDetected } returns flow {
+            listenerEvents += START
+            try {
+                awaitCancellation()
+            } finally {
+                listenerEvents += STOP
             }
         }
     }
@@ -112,6 +101,19 @@ class AssistActivityTest {
             idleMainLooper()
 
             assertEquals(listOf(START), listenerEvents)
+        }
+    }
+
+    @Test
+    fun `Given Assist shown when the configuration changes then its session is not set up again`() {
+        launchAssist { scenario ->
+            coVerify { serverManager.isRegistered() }
+            clearMocks(serverManager, answers = false)
+
+            scenario.recreate()
+            idleMainLooper()
+
+            coVerify(exactly = 0) { serverManager.isRegistered() }
         }
     }
 

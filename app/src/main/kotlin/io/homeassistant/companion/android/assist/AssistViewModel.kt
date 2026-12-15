@@ -8,9 +8,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewModelScope
-import dagger.assisted.Assisted
-import dagger.assisted.AssistedFactory
-import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.ui.AssistMessage
@@ -23,6 +20,7 @@ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineResponse
 import io.homeassistant.companion.android.common.util.AudioUrlPlayer
+import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -58,8 +56,8 @@ sealed interface AssistTrigger {
 }
 
 @Suppress("LongParameterList")
-@HiltViewModel(assistedFactory = AssistViewModel.Factory::class)
-class AssistViewModel internal constructor(
+@HiltViewModel
+class AssistViewModel @VisibleForTesting internal constructor(
     serverManager: ServerManager,
     initialAudioStrategy: AssistAudioStrategy,
     audioUrlPlayer: AudioUrlPlayer,
@@ -69,28 +67,23 @@ class AssistViewModel internal constructor(
     audioDispatcher: CoroutineDispatcher,
 ) : AssistViewModelBase(serverManager, initialAudioStrategy, audioUrlPlayer, application, audioDispatcher) {
 
-    @AssistedInject
+    @Inject
     internal constructor(
         serverManager: ServerManager,
-        @Assisted initialAudioStrategy: AssistAudioStrategy,
+        audioStrategy: WakeWordAssistAudioStrategy,
         audioUrlPlayer: AudioUrlPlayer,
         chimeUseCase: AssistChimeUseCase,
         wakeWordListeningUseCase: WakeWordListeningUseCase,
         application: Application,
     ) : this(
         serverManager,
-        initialAudioStrategy,
+        audioStrategy,
         audioUrlPlayer,
         chimeUseCase,
         wakeWordListeningUseCase,
         application,
         Dispatchers.Default,
     )
-
-    @AssistedFactory
-    interface Factory {
-        fun create(audioStrategy: AssistAudioStrategy): AssistViewModel
-    }
 
     private var filteredServerId: Int? = null
     private val allPipelines = mutableMapOf<Int, List<AssistPipelineResponse>>()
@@ -142,6 +135,9 @@ class AssistViewModel internal constructor(
     /** Setup of the session, or of the one that replaced it. */
     private var setupJob: Job? = null
 
+    /** Change of pipeline asked from the screen, which only applies to the current session. */
+    private var changePipelineJob: Job? = null
+
     /** Listens for the wake word while the screen is visible. */
     private var wakeWordJob: Job? = null
 
@@ -152,7 +148,8 @@ class AssistViewModel internal constructor(
     private var isHidden = false
 
     /**
-     * Sets up the session from what launched Assist: its server, pipeline and input.
+     * Sets up the session from what launched Assist: its server, pipeline and input. Does nothing
+     * when there is already one, e.g. when the activity is recreated.
      *
      * @param serverId server to limit Assist to, or `null` for the pipelines of all servers
      * @param pipelineId pipeline to use, [PIPELINE_LAST_USED] or [PIPELINE_PREFERRED]
@@ -165,6 +162,7 @@ class AssistViewModel internal constructor(
         startListening: Boolean?,
         launchTrigger: AssistTrigger,
     ) {
+        if (setupJob != null) return
         this.hasPermission = hasPermission
         startSession(serverId, pipelineId, startListening, launchTrigger)
     }
@@ -176,7 +174,8 @@ class AssistViewModel internal constructor(
         startListening: Boolean?,
         launchTrigger: AssistTrigger,
     ) {
-        // Whatever the replaced session was recording is not for this one
+        // Whatever the replaced session was recording or selecting is not for this one
+        changePipelineJob?.cancel()
         stopRecording(sendRecorded = false)
         wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
         sessionTrigger = launchTrigger
@@ -455,14 +454,16 @@ class AssistViewModel internal constructor(
         }
     }
 
-    fun changePipeline(serverId: Int, id: String) = viewModelScope.launch {
-        if (serverId == selectedServerId && id == selectedPipeline?.id) return@launch
+    /** Continues with the pipeline [id] of the server [serverId], in a new conversation. */
+    fun changePipeline(serverId: Int, id: String) {
+        if (serverId == selectedServerId && id == selectedPipeline?.id) return
 
         stopRecording(sendRecorded = false)
         stopPlayback()
 
         selectedServerId = serverId
-        setPipeline(id, trigger = AssistTrigger.ScreenUi)
+        changePipelineJob?.cancel()
+        changePipelineJob = viewModelScope.launch { setPipeline(id, trigger = AssistTrigger.ScreenUi) }
     }
 
     private suspend fun setPipeline(id: String?, trigger: AssistTrigger) {
@@ -725,8 +726,8 @@ class AssistViewModel internal constructor(
         // onPause already stopped the recording and may still be sending its audio: stop again only
         // if a follow-up question restarted it since
         if (inputMode == AssistInputMode.VOICE_ACTIVE) stopRecording()
-        // The background listener stops itself when it opens Assist. An Assist that was first
-        // opened without a wake word has no listener of its own to resume it once hidden.
+        // The background listener stops itself when it opens Assist. The listener of this screen
+        // resumes it once stopped, but may not have started, e.g. hidden right after it was opened.
         wakeWordListeningUseCase.resumeListening()
     }
 

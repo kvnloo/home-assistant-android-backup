@@ -892,6 +892,36 @@ class AssistViewModelTest {
         }
 
         @Test
+        fun `Given a pipeline still being selected when a shortcut replaces the session then the selection is dropped`() = runTest {
+            setupVoicePipeline()
+            val selection = CompletableDeferred<Unit>()
+            val pipeline = checkNotNull(webSocketRepository.getAssistPipeline(null))
+            coEvery { webSocketRepository.getAssistPipeline("slow") } coAnswers {
+                selection.await()
+                pipeline.copy(id = "slow")
+            }
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            viewModel.changePipeline(serverId = 1, id = "slow")
+            runCurrent()
+
+            viewModel.onNewIntent(
+                clearConversation = false,
+                serverId = 2,
+                pipelineId = null,
+                startListening = false,
+                launchTrigger = AssistTrigger.ScreenUi,
+            )
+            runCurrent()
+            selection.complete(Unit)
+            runCurrent()
+
+            assertEquals("test-pipeline", viewModel.currentPipeline?.id)
+            assertEquals(2, viewModel.currentPipeline?.serverId)
+            assertEquals(AssistViewModelBase.AssistInputMode.TEXT, viewModel.inputMode)
+        }
+
+        @Test
         fun `Given a session on the active server when another server becomes active then the session stays on its server`() = runTest {
             setupVoicePipelineWithNextRun()
             coEvery { serverManager.getServer(ServerManager.SERVER_ID_ACTIVE) } returns mockk(relaxed = true) {

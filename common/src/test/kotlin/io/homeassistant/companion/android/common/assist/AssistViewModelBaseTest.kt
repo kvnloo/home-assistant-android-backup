@@ -323,6 +323,24 @@ class AssistViewModelBaseTest {
     }
 
     @Test
+    fun `Given a recording stopped before STT_START When a new one starts Then the stopped one still ends on the server`() = runTest {
+        val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
+        viewModel.setupRecorder()
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+        pipelineEventsFlow.emit(createRunStartEvent(handlerId = 42))
+        advanceUntilIdle()
+        viewModel.callStopRecording(sendRecorded = true)
+        advanceUntilIdle()
+
+        viewModel.setupRecorder()
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { webSocketRepository.sendVoiceData(42, byteArrayOf()) }
+    }
+
+    @Test
     fun `Given a stopped recording still sending its audio When the server changes Then its end marker is not sent to the new server`() = runTest {
         val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
         val newServerRepository = mockk<WebSocketRepository>(relaxed = true)
