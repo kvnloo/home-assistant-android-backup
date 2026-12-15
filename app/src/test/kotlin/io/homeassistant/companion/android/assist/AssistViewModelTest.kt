@@ -1005,27 +1005,6 @@ class AssistViewModelTest {
         }
 
         @Test
-        fun `Given a streamed response when a chunk is empty then the next chunks are still added`() = runTest {
-            setupVoicePipeline()
-            viewModel = createAndInitialize(hasPermission = true)
-            runCurrent()
-            pipelineEvents.emit(
-                AssistPipelineEvent(AssistPipelineEventType.STT_END, AssistPipelineSttEnd(mapOf("text" to "Hi"))),
-            )
-            listOf("Hello", "", " world").forEach { chunk ->
-                pipelineEvents.emit(
-                    AssistPipelineEvent(
-                        AssistPipelineEventType.INTENT_PROGRESS,
-                        AssistPipelineIntentProgress(AssistChatLogDelta(chunk)),
-                    ),
-                )
-            }
-            runCurrent()
-
-            assertEquals("Hello world", viewModel.conversation.last().message)
-        }
-
-        @Test
         fun `Given a wake word launch recording early when the pipeline cannot listen then the screen does not wait for a confirmation`() = runTest {
             coEvery { integrationRepository.getLastUsedPipelineSttSupport() } returns true
             coEvery { webSocketRepository.getAssistPipeline(anyNullable()) } returns AssistPipelineResponse(
@@ -1135,6 +1114,33 @@ class AssistViewModelTest {
             advanceTimeBy(CLOSE_INACTIVE)
             runCurrent()
             assertTrue(viewModel.shouldFinish)
+        }
+
+        @Test
+        fun `Given a turn without a response yet when the microphone starts a new one then nothing waits for that response`() = runTest {
+            setupVoicePipelineWithNextRun()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            runCurrent()
+            assertTrue(viewModel.conversation.last().isPlaceholder)
+
+            viewModel.onMicrophoneInput(AssistTrigger.ScreenUi)
+            runCurrent()
+
+            assertEquals("Hi", viewModel.conversation.last().message)
+        }
+
+        @Test
+        fun `Given a streamed response when a chunk is empty then the next chunks are still added`() = runTest {
+            setupVoicePipeline()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            listOf("Hello", "", " world").forEach { emitChunk(it) }
+            runCurrent()
+
+            assertEquals("Hello world", viewModel.conversation.last().message)
         }
 
         @Test
