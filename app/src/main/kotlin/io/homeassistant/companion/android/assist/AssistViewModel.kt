@@ -198,6 +198,7 @@ class AssistViewModel internal constructor(
             return
         }
 
+        bindToActiveServer()
         startProactiveRecording(pipelineId)
         setPipelineIfSupported(pipelineId)
         if (inputMode != AssistInputMode.VOICE_ACTIVE && inputMode != AssistInputMode.VOICE_INACTIVE) {
@@ -209,6 +210,17 @@ class AssistViewModel internal constructor(
 
         userCanManagePipelines = serverManager.getServer()?.user?.isAdmin == true
         loadPipelines()
+    }
+
+    /**
+     * Replaces [ServerManager.SERVER_ID_ACTIVE] with the server it currently stands for: the session
+     * can outlive a change of the active server, which does not know its pipeline and conversation.
+     */
+    private suspend fun bindToActiveServer() {
+        if (selectedServerId != ServerManager.SERVER_ID_ACTIVE) return
+        val activeServerId = serverManager.getServer()?.id ?: return
+        selectedServerId = activeServerId
+        if (filteredServerId == ServerManager.SERVER_ID_ACTIVE) filteredServerId = activeServerId
     }
 
     /** Sets the pipeline asked by the launch, or blocks Assist when the server does not support it. */
@@ -586,6 +598,8 @@ class AssistViewModel internal constructor(
         val isVoice = text == null
         stopPlayback()
         isResponseStreaming = false
+        // Nothing will fill what a previous run still going was about to answer
+        _conversation.removeAll { it.isPlaceholder }
 
         val userMessage = text?.let { AssistMessage(it, isInput = true) } ?: AssistMessage.placeholder(isInput = true)
         _conversation.add(userMessage)

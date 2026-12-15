@@ -241,6 +241,44 @@ class AssistViewModelTest {
             every { audioUrlPlayer.playAudio(any(), any(), any()) } returns playbackStates
         }
 
+        /** Only the first run gets [pipelineEvents], the next one does not receive any event. */
+        private fun setupVoicePipelineWithNextRun() {
+            coEvery {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
+            } returns pipelineEvents andThen MutableSharedFlow()
+        }
+
+        private fun TestScope.hideAndReopenWithWakeWord() {
+            runCurrent()
+            viewModel.onPause()
+            viewModel.onStop()
+            runCurrent()
+            viewModel.onNewIntent(
+                clearConversation = false,
+                serverId = null,
+                pipelineId = null,
+                startListening = null,
+                launchTrigger = AssistTrigger.WakeWord("Okay Nabu"),
+            )
+            viewModel.onStart()
+            runCurrent()
+        }
+
+        private suspend fun emitSttEnd() {
+            pipelineEvents.emit(
+                AssistPipelineEvent(AssistPipelineEventType.STT_END, AssistPipelineSttEnd(mapOf("text" to "Hi"))),
+            )
+        }
+
+        private suspend fun emitChunk(chunk: String) {
+            pipelineEvents.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.INTENT_PROGRESS,
+                    AssistPipelineIntentProgress(AssistChatLogDelta(chunk)),
+                ),
+            )
+        }
+
         private suspend fun emitIntentEnd() {
             pipelineEvents.emit(
                 AssistPipelineEvent(
@@ -805,6 +843,84 @@ class AssistViewModelTest {
             runCurrent()
 
             assertEquals(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE, viewModel.inputMode)
+        }
+
+        @Test
+        fun `Given a response still streaming when a wake word shows the hidden session again then it does not affect the new turn`() = runTest {
+            setupVoicePipelineWithNextRun()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            emitChunk("First")
+            hideAndReopenWithWakeWord()
+            assertEquals(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE, viewModel.inputMode)
+
+            emitChunk(" late")
+            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
+            runCurrent()
+
+            assertEquals("First", viewModel.conversation.last().message)
+            assertEquals(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE, viewModel.inputMode)
+        }
+
+        @Test
+        fun `Given a run still going when a wake word shows the hidden session again then the new turn continues its conversation`() = runTest {
+            setupVoicePipelineWithNextRun()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitIntentEnd() // The server gives the conversation its id
+
+            hideAndReopenWithWakeWord()
+
+            coVerify(exactly = 1) {
+                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), "test-conv", "Okay Nabu")
+            }
+        }
+
+        @Test
+        fun `Given a turn without a response yet when a wake word starts a new one then nothing waits for that response`() = runTest {
+            setupVoicePipelineWithNextRun()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            runCurrent()
+            assertTrue(viewModel.conversation.last().isPlaceholder)
+
+            hideAndReopenWithWakeWord()
+
+            assertEquals("Hi", viewModel.conversation.last().message)
+        }
+
+        @Test
+        fun `Given a session on the active server when another server becomes active then the session stays on its server`() = runTest {
+            setupVoicePipelineWithNextRun()
+            coEvery { serverManager.getServer(ServerManager.SERVER_ID_ACTIVE) } returns mockk(relaxed = true) {
+                every { id } returns 1
+            }
+            coEvery { webSocketRepository.getAssistPipelines() } returns AssistPipelineListResponse(
+                pipelines = listOf(checkNotNull(webSocketRepository.getAssistPipeline(null))),
+                preferredPipeline = "test-pipeline",
+            )
+            viewModel = createViewModel()
+            viewModel.initialize(
+                hasPermission = true,
+                serverId = ServerManager.SERVER_ID_ACTIVE,
+                pipelineId = null,
+                startListening = null,
+                launchTrigger = AssistTrigger.ScreenUi,
+            )
+            viewModel.onStart()
+            runCurrent()
+
+            hideAndReopenWithWakeWord()
+
+            assertEquals(1, viewModel.currentPipeline?.serverId)
+            assertEquals(listOf(1), viewModel.pipelines.map { it.serverId })
+            // The active server can change between two lookups, so it is never used directly
+            coVerify(exactly = 0) {
+                serverManager.webSocketRepository(ServerManager.SERVER_ID_ACTIVE)
+                serverManager.integrationRepository(ServerManager.SERVER_ID_ACTIVE)
+            }
         }
 
         @Test

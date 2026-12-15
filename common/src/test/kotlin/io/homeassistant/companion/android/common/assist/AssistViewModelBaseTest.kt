@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -294,6 +295,50 @@ class AssistViewModelBaseTest {
         // Only the chunk already in flight reached the server
         coVerify(exactly = 1) { webSocketRepository.sendVoiceData(any(), any()) }
         coVerify(exactly = 1) { webSocketRepository.sendVoiceData(handlerId, samples1.toAudioBytes()) }
+    }
+
+    @Test
+    fun `Given a stopped recording still sending its audio When a new one starts Then the new one is not interrupted`() = runTest {
+        val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
+        val newHandlerId = 43
+        val newSamples = shortArrayOf(4, 5, 6)
+        val sendGate = CompletableDeferred<Boolean>()
+        coEvery { webSocketRepository.sendVoiceData(42, any()) } coAnswers { sendGate.await() }
+        startRecordingWithBlockedSend(viewModel, handlerId = 42)
+        viewModel.callStopRecording(sendRecorded = true)
+        advanceUntilIdle()
+
+        viewModel.setupRecorder()
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+        sendGate.complete(true)
+        advanceUntilIdle()
+        pipelineEventsFlow.emit(createRunStartEvent(newHandlerId))
+        pipelineEventsFlow.emit(createSttStartEvent())
+        audioDataFlow.emit(newSamples)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { webSocketRepository.sendVoiceData(42, byteArrayOf()) }
+        coVerify(exactly = 1) { webSocketRepository.sendVoiceData(newHandlerId, newSamples.toAudioBytes()) }
+    }
+
+    @Test
+    fun `Given a stopped recording still sending its audio When the server changes Then its end marker is not sent to the new server`() = runTest {
+        val viewModel = TestAssistViewModel(audioDispatcher = StandardTestDispatcher(testScheduler))
+        val newServerRepository = mockk<WebSocketRepository>(relaxed = true)
+        coEvery { serverManager.webSocketRepository(2) } returns newServerRepository
+        val sendGate = CompletableDeferred<Boolean>()
+        coEvery { webSocketRepository.sendVoiceData(any(), any()) } coAnswers { sendGate.await() }
+        startRecordingWithBlockedSend(viewModel, handlerId = 42)
+        viewModel.callStopRecording(sendRecorded = true)
+        advanceUntilIdle()
+
+        viewModel.selectServer(2)
+        sendGate.complete(true)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { webSocketRepository.sendVoiceData(42, byteArrayOf()) }
+        coVerify(exactly = 0) { newServerRepository.sendVoiceData(any(), any()) }
     }
 
     @Test
@@ -593,6 +638,17 @@ class AssistViewModelBaseTest {
         )
     }
 
+    /** Starts a recording whose first audio is being sent, which the test keeps from completing. */
+    private suspend fun TestScope.startRecordingWithBlockedSend(viewModel: TestAssistViewModel, handlerId: Int) {
+        viewModel.setupRecorder()
+        viewModel.runVoicePipeline()
+        advanceUntilIdle()
+        pipelineEventsFlow.emit(createRunStartEvent(handlerId))
+        pipelineEventsFlow.emit(createSttStartEvent())
+        audioDataFlow.emit(shortArrayOf(1, 2, 3))
+        advanceUntilIdle()
+    }
+
     private fun createSttStartEvent(): AssistPipelineEvent {
         return AssistPipelineEvent(
             type = AssistPipelineEventType.STT_START,
@@ -647,6 +703,10 @@ class AssistViewModelBaseTest {
                 wakeWordPhrase = wakeWordPhrase,
                 onEvent = { receivedEvents += it },
             )
+        }
+
+        fun selectServer(serverId: Int) {
+            selectedServerId = serverId
         }
 
         fun callStopRecording(sendRecorded: Boolean = true) {
