@@ -10,9 +10,11 @@ import io.homeassistant.companion.android.common.data.servers.ServerConnectionSt
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.common.data.servers.UrlState
 import io.homeassistant.companion.android.common.data.websocket.WebSocketRepository
+import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistChatLogDelta
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineEvent
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineEventType
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineIntentEnd
+import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineIntentProgress
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineListResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineResponse
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineRunStart
@@ -149,7 +151,7 @@ class AssistViewModelTest {
         audioStrategy: AssistAudioStrategy? = null,
     ): AssistViewModel {
         val vm = audioStrategy?.let { createViewModel(it) } ?: createViewModel()
-        vm.onCreate(
+        vm.initialize(
             hasPermission = hasPermission,
             serverId = null,
             pipelineId = null,
@@ -213,6 +215,15 @@ class AssistViewModelTest {
         private suspend fun emitSttEnd() {
             pipelineEvents.emit(
                 AssistPipelineEvent(AssistPipelineEventType.STT_END, AssistPipelineSttEnd(mapOf("text" to "Hi"))),
+            )
+        }
+
+        private suspend fun emitChunk(chunk: String) {
+            pipelineEvents.emit(
+                AssistPipelineEvent(
+                    AssistPipelineEventType.INTENT_PROGRESS,
+                    AssistPipelineIntentProgress(AssistChatLogDelta(chunk)),
+                ),
             )
         }
 
@@ -475,6 +486,18 @@ class AssistViewModelTest {
         }
 
         @Test
+        fun `Given a streamed response when a chunk is empty then the next chunks are still added`() = runTest {
+            setupVoicePipeline()
+            viewModel = createAndInitialize(hasPermission = true)
+            runCurrent()
+            emitSttEnd()
+            listOf("Hello", "", " world").forEach { emitChunk(it) }
+            runCurrent()
+
+            assertEquals("Hello world", viewModel.conversation.last().message)
+        }
+
+        @Test
         fun `Given voice inactive mode with placeholder message when CLOSE_INACTIVE elapses then shouldFinish is false`() = runTest {
             setupVoicePipeline()
             coEvery {
@@ -654,7 +677,7 @@ class AssistViewModelTest {
         @Test
         fun `Given not a wake word session when CLOSE_INACTIVE elapses then shouldFinish is false`() = runTest {
             viewModel = createViewModel()
-            viewModel.onCreate(
+            viewModel.initialize(
                 hasPermission = false,
                 serverId = null,
                 pipelineId = null,
@@ -718,7 +741,7 @@ class AssistViewModelTest {
             // Its own scheduler, so the failure is reported before anything runs on the main dispatcher
             val audioScheduler = TestCoroutineScheduler()
             viewModel = createViewModel(failingStrategy, audioDispatcher = StandardTestDispatcher(audioScheduler))
-            viewModel.onCreate(
+            viewModel.initialize(
                 hasPermission = true,
                 serverId = null,
                 pipelineId = null,
