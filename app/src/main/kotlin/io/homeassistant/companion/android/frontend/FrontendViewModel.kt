@@ -1127,6 +1127,7 @@ internal class FrontendViewModel @VisibleForTesting constructor(
                         errorDetails = "Session not authenticated",
                         rawErrorType = "SessionNotConnected",
                     ),
+                    serverId = result.serverId,
                 )
             }
 
@@ -1151,6 +1152,7 @@ internal class FrontendViewModel @VisibleForTesting constructor(
                         errorDetails = "No URL available",
                         rawErrorType = "NoUrlAvailable",
                     ),
+                    serverId = result.serverId,
                 )
             }
 
@@ -1232,12 +1234,12 @@ internal class FrontendViewModel @VisibleForTesting constructor(
         else -> this::class.simpleName.orEmpty()
     }
 
-    private fun onError(error: FrontendConnectionError) {
+    private fun onError(error: FrontendConnectionError, serverId: Int = _viewState.value.serverId) {
         Timber.w("Frontend error: ${error::class.simpleName}")
         val actions = errorActions(error)
         _viewState.update { currentState ->
             FrontendViewState.Error(
-                serverId = currentState.serverId,
+                serverId = serverId,
                 url = currentState.url,
                 error = error,
                 actions = actions,
