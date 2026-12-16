@@ -728,6 +728,9 @@ class AssistViewModelTest {
             )
             runCurrent()
 
+            coEvery { serverManager.getServer(ServerManager.SERVER_ID_ACTIVE) } returns mockk(relaxed = true) {
+                every { id } returns 2
+            }
             reopenWithWakeWord()
 
             assertEquals(1, viewModel.currentPipeline?.serverId)
@@ -1302,6 +1305,24 @@ class AssistViewModelTest {
             runCurrent()
 
             assertEquals(1, permission.listenerStarts)
+        }
+
+        @Test
+        fun `Given the error of a failed setup shown when the wake word sets Assist up again then the screen stays visible`() = runTest {
+            coEvery { integrationRepository.getLastUsedPipelineSttSupport() } returns true
+            coEvery {
+                integrationRepository.isHomeAssistantVersionAtLeast(any(), any(), any())
+            } returns false coAndThen { awaitCancellation() }
+            viewModel = createAndInitialize(hasPermission = true, audioStrategy = audioStrategy)
+            runCurrent()
+            assertEquals(AssistViewModelBase.AssistInputMode.BLOCKED, viewModel.inputMode)
+
+            wakeWordDetected.emit("Okay Nabu")
+            runCurrent()
+
+            // Already listening while the new setup is still running
+            assertEquals(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE, viewModel.inputMode)
+            assertFalse(viewModel.pendingWakeWordConfirmation)
         }
 
         @Test
